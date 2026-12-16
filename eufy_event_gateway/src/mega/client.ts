@@ -85,6 +85,20 @@ class MegaLoginAttemptLimitError extends Error {
   }
 }
 
+/**
+ * Fork: the cached session ran past its own tokenExpiresAt (Mega grants ~30 days). Nothing was
+ * rejected by the server - the client refuses locally - so before this marker the inventory
+ * recovery never recognised it and the gateway logged "Mega authentication is required" every
+ * minute until it was restarted (no live view, no snapshots). Same message, so callers and tests
+ * that match the text are unchanged.
+ */
+class MegaSessionExpiredError extends Error {
+  constructor() {
+    super("Mega authentication is required");
+    this.name = "MegaSessionExpiredError";
+  }
+}
+
 // Android thumbnail processing retries at one, three, five and ten seconds.
 const MEDIA_NOT_READY_DELAYS_MS = [1_000, 2_000, 2_000, 5_000] as const;
 const CIPHER_IDENTITY_RECOVERY_INTERVAL_MS = 10 * 60_000;
@@ -790,6 +804,7 @@ export class MegaClient {
    * The normal login path retains CAPTCHA and verification challenges.
    */
   isSessionInvalidError(error: unknown): boolean {
+    if (error instanceof MegaSessionExpiredError) return true;
     if (error instanceof MegaHttpAuthenticationRejection) return error.sessionRejected;
     return error instanceof Error && (error.message === "Mega request failed (HTTP 401)" || [...AUTH_SESSION_INVALID_CODES].some((code) => error.message.includes(`Mega request failed (${code}:`)) ||
       /Mega request failed \(401:.*token not exist/i.test(error.message));
@@ -1523,7 +1538,15 @@ export class MegaClient {
   }
 
   #requireAuthentication(): void {
-    if (!this.isAuthenticated) throw new Error("Mega authentication is required");
+    if (this.isAuthenticated) return;
+    // Fork: a complete session that has only run past its expiry can be restored by signing in
+    // again (isSessionInvalidError -> the provider's one-shot recovery). Pending verification and
+    // missing sessions still need the user, so they keep the plain error.
+    const session = this.#session;
+    if (session && session.verificationPending !== true && session.authToken.length > 0 && session.userId.length > 0) {
+      throw new MegaSessionExpiredError();
+    }
+    throw new Error("Mega authentication is required");
   }
 }
 
